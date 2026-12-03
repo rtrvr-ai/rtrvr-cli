@@ -50,6 +50,11 @@ async function pkceChallenge(verifier: string): Promise<string> {
   return createHash('sha256').update(verifier).digest('base64url');
 }
 
+function isPkceRequired(): boolean {
+  const raw = process.env.RTRVR_CLI_REQUIRE_PKCE?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
 export async function startCliOAuth(baseUrl: string): Promise<CliOAuthStartResult> {
   const normalized = trimTrailingSlash(baseUrl);
   const codeVerifier = randomBase64Url(32);
@@ -74,6 +79,14 @@ export async function startCliOAuth(baseUrl: string): Promise<CliOAuthStartResul
     if (!(error instanceof OAuthHttpError) || ![404, 405, 501].includes(error.status)) {
       throw error;
     }
+    if (isPkceRequired()) {
+      throw new Error(
+        `Refusing OAuth downgrade from v2 (PKCE S256) to legacy v1 (no PKCE) because RTRVR_CLI_REQUIRE_PKCE is enabled (server returned HTTP ${error.status}).`,
+      );
+    }
+    console.warn(
+      `Warning: OAuth v2 PKCE endpoint returned HTTP ${error.status}; falling back to legacy v1 OAuth without PKCE. Set RTRVR_CLI_REQUIRE_PKCE=1 to disallow downgrade.`,
+    );
     protocolVersion = 1;
     payload = await requestJson(`${normalized}/cli/auth/start`, {
       method: 'POST',
@@ -94,6 +107,11 @@ export async function startCliOAuth(baseUrl: string): Promise<CliOAuthStartResul
     ?? readNumber(payload, 'interval_ms')
     ?? 2000;
 
+  const rawPollUrl =
+    readString(payload, protocolVersion === 2 ? 'statusUrl' : 'pollUrl')
+    ?? readString(payload, protocolVersion === 2 ? 'status_url' : 'poll_url');
+  const validatedPollUrl = rawPollUrl ? absolutizePollUrl(normalized, rawPollUrl) : undefined;
+
   return {
     protocolVersion,
     sessionId,
@@ -101,9 +119,7 @@ export async function startCliOAuth(baseUrl: string): Promise<CliOAuthStartResul
       readString(payload, 'verificationUrl')
       ?? readString(payload, 'verification_url')
       ?? readString(payload, 'url'),
-    pollUrl:
-      readString(payload, protocolVersion === 2 ? 'statusUrl' : 'pollUrl')
-      ?? readString(payload, protocolVersion === 2 ? 'status_url' : 'poll_url'),
+    pollUrl: validatedPollUrl,
     userCode: readString(payload, 'userCode') ?? readString(payload, 'user_code'),
     intervalMs: clamp(intervalMs, MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS),
     expiresAt: readString(payload, 'expiresAt') ?? readString(payload, 'expires_at'),
@@ -324,16 +340,56 @@ function trimTrailingSlash(value: string): string {
   return value.endsWith('/') ? value.slice(0, -1) : value;
 }
 
-function absolutizePollUrl(baseUrl: string, pollUrl: string): string {
-  if (pollUrl.startsWith('http://') || pollUrl.startsWith('https://')) {
-    return pollUrl;
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1' || normalized === '[::1]';
+}
+
+export function absolutizePollUrl(baseUrl: string, pollUrl: string): string {
+  const trimmedPoll = pollUrl.trim();
+  if (!trimmedPoll) {
+    throw new Error('OAuth poll URL must not be empty.');
   }
 
-  if (pollUrl.startsWith('/')) {
-    return `${baseUrl}${pollUrl}`;
+  let base: URL;
+  try {
+    base = new URL(`${trimTrailingSlash(baseUrl.trim())}/`);
+  } catch {
+    throw new Error(`Invalid OAuth base URL '${baseUrl}'.`);
   }
 
-  return `${baseUrl}/${pollUrl}`;
+  const baseIsHttps = base.protocol === 'https:';
+  const baseIsLoopbackHttp = base.protocol === 'http:' && isLoopbackHostname(base.hostname);
+  if (!baseIsHttps && !baseIsLoopbackHttp) {
+    throw new Error(
+      `Refusing insecure OAuth base URL '${baseUrl}'. HTTPS is required unless using localhost or 127.0.0.1.`,
+    );
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmedPoll, base);
+  } catch {
+    throw new Error(`Invalid OAuth poll URL '${pollUrl}'.`);
+  }
+
+  if (resolved.username || resolved.password) {
+    throw new Error('Refusing OAuth poll URL containing embedded credentials.');
+  }
+
+  const resolvedIsHttps = resolved.protocol === 'https:';
+  const resolvedIsLoopbackHttp = resolved.protocol === 'http:' && isLoopbackHostname(resolved.hostname);
+  if (!resolvedIsHttps && !(baseIsLoopbackHttp && resolvedIsLoopbackHttp)) {
+    throw new Error(`Refusing insecure OAuth poll URL '${resolved.toString()}'. HTTPS is required.`);
+  }
+
+  if (resolved.origin !== base.origin) {
+    throw new Error(
+      `Refusing cross-origin OAuth poll URL '${resolved.origin}' (expected '${base.origin}').`,
+    );
+  }
+
+  return resolved.toString();
 }
 
 function clamp(value: number, min: number, max: number): number {

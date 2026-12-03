@@ -119,8 +119,18 @@ export async function saveConfig(config: CliConfig): Promise<void> {
   const configDir = getConfigDir();
   const configPath = getConfigPath();
 
-  await fs.mkdir(configDir, { recursive: true });
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  await fs.mkdir(configDir, { recursive: true, mode: 0o700 });
+  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  if (process.platform !== 'win32') {
+    try {
+      await fs.chmod(configPath, 0o600);
+    } catch {
+      // Best-effort on filesystems without POSIX chmod support.
+    }
+  }
 }
 
 export async function clearAuthFromConfig(): Promise<CliConfig> {
