@@ -50,8 +50,13 @@ async function pkceChallenge(verifier: string): Promise<string> {
   return createHash('sha256').update(verifier).digest('base64url');
 }
 
+function isPkceRequired(): boolean {
+  const raw = process.env.RTRVR_CLI_REQUIRE_PKCE?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
 export async function startCliOAuth(baseUrl: string): Promise<CliOAuthStartResult> {
-  const normalized = trimTrailingSlash(baseUrl);
+  const normalized = validateOAuthBaseUrl(baseUrl);
   const codeVerifier = randomBase64Url(32);
   const clientInfo = {
     client: 'rtrvr-cli',
@@ -74,6 +79,14 @@ export async function startCliOAuth(baseUrl: string): Promise<CliOAuthStartResul
     if (!(error instanceof OAuthHttpError) || ![404, 405, 501].includes(error.status)) {
       throw error;
     }
+    if (isPkceRequired()) {
+      throw new Error(
+        `Refusing OAuth downgrade from v2 (PKCE S256) to legacy v1 (no PKCE) because RTRVR_CLI_REQUIRE_PKCE is enabled (server returned HTTP ${error.status}).`,
+      );
+    }
+    console.warn(
+      `Warning: OAuth v2 PKCE endpoint returned HTTP ${error.status}; falling back to legacy v1 OAuth without PKCE. Set RTRVR_CLI_REQUIRE_PKCE=1 to disallow downgrade.`,
+    );
     protocolVersion = 1;
     payload = await requestJson(`${normalized}/cli/auth/start`, {
       method: 'POST',
@@ -94,16 +107,24 @@ export async function startCliOAuth(baseUrl: string): Promise<CliOAuthStartResul
     ?? readNumber(payload, 'interval_ms')
     ?? 2000;
 
+  const rawPollUrl =
+    readString(payload, protocolVersion === 2 ? 'statusUrl' : 'pollUrl')
+    ?? readString(payload, protocolVersion === 2 ? 'status_url' : 'poll_url');
+  const validatedPollUrl = rawPollUrl ? absolutizePollUrl(normalized, rawPollUrl) : undefined;
+
+  const rawVerificationUrl =
+    readString(payload, 'verificationUrl')
+    ?? readString(payload, 'verification_url')
+    ?? readString(payload, 'url');
+  const validatedVerificationUrl = rawVerificationUrl
+    ? validateVerificationUrl(rawVerificationUrl)
+    : undefined;
+
   return {
     protocolVersion,
     sessionId,
-    verificationUrl:
-      readString(payload, 'verificationUrl')
-      ?? readString(payload, 'verification_url')
-      ?? readString(payload, 'url'),
-    pollUrl:
-      readString(payload, protocolVersion === 2 ? 'statusUrl' : 'pollUrl')
-      ?? readString(payload, protocolVersion === 2 ? 'status_url' : 'poll_url'),
+    verificationUrl: validatedVerificationUrl,
+    pollUrl: validatedPollUrl,
     userCode: readString(payload, 'userCode') ?? readString(payload, 'user_code'),
     intervalMs: clamp(intervalMs, MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS),
     expiresAt: readString(payload, 'expiresAt') ?? readString(payload, 'expires_at'),
@@ -117,7 +138,7 @@ export async function pollCliOAuth(
   start: CliOAuthStartResult,
   options?: PollCliOAuthOptions,
 ): Promise<CliOAuthPollResult> {
-  const normalized = trimTrailingSlash(baseUrl);
+  const normalized = validateOAuthBaseUrl(baseUrl);
   let intervalMs = clamp(options?.intervalMs ?? start.intervalMs, MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS);
   const timeoutMs = clamp(options?.timeoutMs ?? 180_000, 1_000, MAX_OAUTH_TIMEOUT_MS);
   const startedAt = Date.now();
@@ -235,6 +256,7 @@ async function requestJsonWithMetadata(
   try {
     const response = await fetch(url, {
       method: options.method,
+      redirect: 'error',
       headers: {
         Accept: 'application/json',
         ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
@@ -242,6 +264,10 @@ async function requestJsonWithMetadata(
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       signal: request.signal,
     });
+
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      throw new Error(`Refusing OAuth HTTP redirect from '${url}'.`);
+    }
 
     const text = await response.text();
     const payload = safeParseRecord(text);
@@ -320,20 +346,156 @@ function readBoolean(record: Record<string, unknown>, key: string): boolean | un
   return typeof value === 'boolean' ? value : undefined;
 }
 
-function trimTrailingSlash(value: string): string {
-  return value.endsWith('/') ? value.slice(0, -1) : value;
+function normalizeBasePath(pathname: string): string {
+  const trimmed = pathname.replace(/\/+$/, '');
+  return trimmed === '' || trimmed === '/' ? '' : trimmed;
 }
 
-function absolutizePollUrl(baseUrl: string, pollUrl: string): string {
-  if (pollUrl.startsWith('http://') || pollUrl.startsWith('https://')) {
-    return pollUrl;
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1' || normalized === '[::1]';
+}
+
+export function validateOAuthBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid OAuth base URL '${baseUrl}'.`);
   }
 
-  if (pollUrl.startsWith('/')) {
-    return `${baseUrl}${pollUrl}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid OAuth base URL '${baseUrl}'.`);
   }
 
-  return `${baseUrl}/${pollUrl}`;
+  if (parsed.username || parsed.password) {
+    throw new Error('Refusing OAuth base URL containing embedded credentials.');
+  }
+
+  const isHttps = parsed.protocol === 'https:';
+  const isLoopbackHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error(
+      `Refusing insecure OAuth base URL '${baseUrl}'. HTTPS is required unless using localhost or 127.0.0.1.`,
+    );
+  }
+
+  if (parsed.search || parsed.hash) {
+    throw new Error(`Invalid OAuth base URL '${baseUrl}': query and fragment are not allowed.`);
+  }
+
+  const basePath = normalizeBasePath(parsed.pathname);
+  return `${parsed.origin}${basePath}`;
+}
+
+const FORBIDDEN_VERIFICATION_URL_CHARS = /[\u0000-\u001F\u007F\s|^<>"'`\\;$(){}]/;
+const INVALID_PERCENT_ENCODING = /%(?![0-9A-Fa-f]{2})/;
+
+export function validateVerificationUrl(verificationUrl: string): string {
+  if (typeof verificationUrl !== 'string' || verificationUrl.length === 0) {
+    throw new Error('OAuth verification URL must not be empty.');
+  }
+  if (FORBIDDEN_VERIFICATION_URL_CHARS.test(verificationUrl)) {
+    throw new Error(
+      'Refusing OAuth verification URL containing forbidden whitespace, control, or shell characters.',
+    );
+  }
+  if (INVALID_PERCENT_ENCODING.test(verificationUrl)) {
+    throw new Error('Refusing OAuth verification URL containing malformed percent-encoding.');
+  }
+  if (verificationUrl.includes('&&')) {
+    throw new Error('Refusing OAuth verification URL containing forbidden shell operator sequence.');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(verificationUrl);
+  } catch {
+    throw new Error(`Invalid OAuth verification URL '${verificationUrl}'.`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Refusing OAuth verification URL containing embedded credentials.');
+  }
+
+  const isHttps = parsed.protocol === 'https:';
+  const isLoopbackHttp = parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error(
+      `Refusing insecure OAuth verification URL '${verificationUrl}'. HTTPS is required unless using localhost or 127.0.0.1.`,
+    );
+  }
+
+  if (parsed.pathname.includes('&')) {
+    throw new Error('Refusing OAuth verification URL containing forbidden character in path.');
+  }
+
+  return parsed.toString();
+}
+
+export function absolutizePollUrl(baseUrl: string, pollUrl: string): string {
+  const trimmedPoll = pollUrl.trim();
+  if (!trimmedPoll) {
+    throw new Error('OAuth poll URL must not be empty.');
+  }
+
+  const normalizedBase = validateOAuthBaseUrl(baseUrl);
+  const base = new URL(normalizedBase);
+  const basePath = normalizeBasePath(base.pathname);
+  const baseDir = new URL(`${base.origin}${basePath}/`);
+  const baseIsLoopbackHttp = base.protocol === 'http:' && isLoopbackHostname(base.hostname);
+
+  if (trimmedPoll.startsWith('//') || trimmedPoll.startsWith('/\\') || trimmedPoll.startsWith('\\')) {
+    throw new Error(`Refusing cross-origin network-path OAuth poll URL '${pollUrl}'.`);
+  }
+
+  let resolved: URL;
+  try {
+    if (trimmedPoll.startsWith('/')) {
+      if (
+        basePath
+        && (trimmedPoll === basePath
+          || trimmedPoll.startsWith(`${basePath}/`)
+          || trimmedPoll.startsWith(`${basePath}?`)
+          || trimmedPoll.startsWith(`${basePath}#`))
+      ) {
+        resolved = new URL(trimmedPoll, base.origin);
+      } else {
+        // Preserve path-prefixed base URLs (e.g. Firebase Emulator / reverse-proxy mounts)
+        // while ensuring single-leading-slash paths cannot be re-parsed as schemes.
+        resolved = new URL(`./${trimmedPoll.slice(1)}`, baseDir);
+      }
+    } else {
+      resolved = new URL(trimmedPoll, baseDir);
+    }
+  } catch {
+    throw new Error(`Invalid OAuth poll URL '${pollUrl}'.`);
+  }
+
+  if (resolved.username || resolved.password) {
+    throw new Error('Refusing OAuth poll URL containing embedded credentials.');
+  }
+
+  const resolvedIsHttps = resolved.protocol === 'https:';
+  const resolvedIsLoopbackHttp = resolved.protocol === 'http:' && isLoopbackHostname(resolved.hostname);
+  if (!resolvedIsHttps && !(baseIsLoopbackHttp && resolvedIsLoopbackHttp)) {
+    throw new Error(`Refusing insecure OAuth poll URL '${resolved.toString()}'. HTTPS is required.`);
+  }
+
+  if (resolved.origin !== base.origin) {
+    throw new Error(
+      `Refusing cross-origin OAuth poll URL '${resolved.origin}' (expected '${base.origin}').`,
+    );
+  }
+
+  if (basePath && resolved.pathname !== basePath && !resolved.pathname.startsWith(`${basePath}/`)) {
+    throw new Error(
+      `Refusing OAuth poll URL '${resolved.pathname}' that escapes base path '${basePath}'.`,
+    );
+  }
+
+  return resolved.toString();
 }
 
 function clamp(value: number, min: number, max: number): number {

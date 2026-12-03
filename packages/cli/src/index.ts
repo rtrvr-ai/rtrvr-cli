@@ -50,7 +50,7 @@ import {
   setSecureApiKey,
   type SecureStoreBackend,
 } from './utils/secrets.js';
-import { pollCliOAuth, startCliOAuth } from './utils/oauth.js';
+import { pollCliOAuth, startCliOAuth, validateVerificationUrl } from './utils/oauth.js';
 import type { StreamExecutionEvent } from './utils/events.js';
 
 type CliSdk = ReturnType<typeof createRtrvrClient>;
@@ -1972,16 +1972,22 @@ async function promptForTokenIfMissing(): Promise<string | undefined> {
 }
 
 function tryOpenInBrowser(url: string): void {
+  const safeUrl = validateVerificationUrl(url);
   const platform = process.platform;
   if (platform === 'darwin') {
-    spawn('open', [url], { stdio: 'ignore', detached: true }).unref();
+    spawn('open', [safeUrl], { stdio: 'ignore', detached: true }).unref();
     return;
   }
   if (platform === 'win32') {
-    spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true }).unref();
+    // Avoid cmd.exe shell parsing of metacharacters by invoking url.dll directly without a shell.
+    spawn('rundll32.exe', ['url.dll,FileProtocolHandler', safeUrl], {
+      stdio: 'ignore',
+      detached: true,
+      windowsHide: true,
+    }).unref();
     return;
   }
-  spawn('xdg-open', [url], { stdio: 'ignore', detached: true }).unref();
+  spawn('xdg-open', [safeUrl], { stdio: 'ignore', detached: true }).unref();
 }
 
 function isInteractiveTerminal(): boolean {
