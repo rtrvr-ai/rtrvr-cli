@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -120,16 +122,36 @@ export async function saveConfig(config: CliConfig): Promise<void> {
   const configPath = getConfigPath();
 
   await fs.mkdir(configDir, { recursive: true, mode: 0o700 });
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  if (process.platform !== 'win32') {
-    try {
-      await fs.chmod(configPath, 0o600);
-    } catch {
-      // Best-effort on filesystems without POSIX chmod support.
+  const payload = `${JSON.stringify(config, null, 2)}\n`;
+  const tmpPath = path.join(
+    configDir,
+    `.config.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`,
+  );
+
+  let handle: fs.FileHandle | undefined;
+  try {
+    handle = await fs.open(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o600,
+    );
+    await handle.writeFile(payload, { encoding: 'utf8' });
+    if (process.platform !== 'win32') {
+      try {
+        await handle.chmod(0o600);
+      } catch {
+        // Best-effort on filesystems without POSIX chmod support.
+      }
     }
+    await handle.close();
+    handle = undefined;
+    await fs.rename(tmpPath, configPath);
+  } catch (error) {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+    await fs.unlink(tmpPath).catch(() => {});
+    throw error;
   }
 }
 
